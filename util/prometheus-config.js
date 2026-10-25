@@ -33,7 +33,7 @@ const prometheusConfig = {
   lokiConfig: {
     enabled: process.env.LOKI_ENABLED !== "false",
     host: process.env.LOKI_HOST || "localhost",
-    port: Number(process.env.LOKI_PORT || 3100),
+    port: process.env.LOKI_PORT ? Number(process.env.LOKI_PORT) : undefined,
     endpoint: "/loki/api/v1/push",
   },
 

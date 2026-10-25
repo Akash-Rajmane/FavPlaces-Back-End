@@ -9,8 +9,7 @@ const redisUrl =
     ? `redis://${process.env.REDIS_HOST}:${process.env.REDIS_PORT || 6379}`
     : null);
 
-const redisEnabled =
-  process.env.REDIS_ENABLED !== "false" && Boolean(redisUrl);
+const redisEnabled = process.env.REDIS_ENABLED !== "false" && Boolean(redisUrl);
 
 let client = null;
 let connectPromise = null;
@@ -20,7 +19,9 @@ let connectionFailedUntil = 0;
 const ensureClient = () => {
   if (!redisEnabled || Date.now() < connectionFailedUntil) {
     if (!redisDisabledLogged && !redisEnabled) {
-      cacheLogger.info("Redis caching is disabled because no Redis connection is configured");
+      cacheLogger.info(
+        "Redis caching is disabled because no Redis connection is configured",
+      );
       redisDisabledLogged = true;
     }
 
@@ -77,7 +78,7 @@ const getClient = async () => {
     await Promise.race([
       connectPromise,
       new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("Redis connection timeout")), 1000)
+        setTimeout(() => reject(new Error("Redis connection timeout")), 1000),
       ),
     ]);
     return redisClient;
@@ -167,7 +168,9 @@ const remember = async (key, ttlSeconds, loader) => {
       return { value: cachedValue, cacheHit: true };
     }
   } catch (error) {
-    cacheLogger.warn("Cache read failed, skipping cache", { error: error.message });
+    cacheLogger.warn("Cache read failed, skipping cache", {
+      error: error.message,
+    });
   }
 
   const freshValue = await loader();
