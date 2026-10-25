@@ -25,6 +25,7 @@ import {
 } from "./middleware/request-context.js";
 import logger from "./util/logger.js";
 import prometheusConfig from "./util/prometheus-config.js";
+import { startMetricsPusher } from "./util/metrics-pusher.js";
 
 dotenv.config();
 
@@ -182,6 +183,7 @@ mongoose
   .then(() => {
     app.listen(port, () => {
       setApplicationReady(true);
+      startMetricsPusher();
       appLogger.info("Server started successfully", {
         port,
         environment: prometheusConfig.environment,
