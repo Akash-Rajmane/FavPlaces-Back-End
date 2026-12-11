@@ -275,7 +275,7 @@ const getPlaceById = async (req, res, next) => {
     image: optimizeCloudinaryUrl(place.image, PLACE_DETAIL_TRANSFORM),
   };
 
-  await setJson(cacheKey, placePayload, 120);
+  await setJson(cacheKey, placePayload, 21600);
 
   res.set("Cache-Control", "public, max-age=0, must-revalidate");
   res.json({ place: placePayload });
@@ -353,7 +353,7 @@ const getPlacesByUserId = async (req, res, next) => {
     },
   };
 
-  await setJson(cacheKey, payload, 120);
+  await setJson(cacheKey, payload, 3600);
 
   res.set("Cache-Control", "public, max-age=0, must-revalidate");
   res.json(payload);

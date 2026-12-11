@@ -101,7 +101,7 @@ async function getCoordsForAddress(address) {
       const data = response.data;
       if (data && data.status === "OK" && data.results && data.results.length > 0) {
         const coords = data.results[0].geometry.location;
-        await setJson(cacheKey, coords, 86400);
+        await setJson(cacheKey, coords, 604800);
         return coords;
       }
 
@@ -121,7 +121,7 @@ async function getCoordsForAddress(address) {
   // Fallback to Gemini geocoding if Google Maps API key is restricted or failed
   try {
     const coords = await getCoordsWithGemini(address);
-    await setJson(cacheKey, coords, 86400);
+    await setJson(cacheKey, coords, 604800);
     return coords;
   } catch (geminiError) {
     locationLogger.error("Both Google Maps and Gemini geocoding failed", {

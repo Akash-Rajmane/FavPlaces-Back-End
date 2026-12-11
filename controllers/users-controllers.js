@@ -84,7 +84,7 @@ const getUsers = async (req, res, next) => {
       try {
         const { value, cacheHit } = await remember(
           cacheKeys.publicUsers(page, limit),
-          120,
+          21600,
           fetchPublicUsers,
         );
         payload = value;

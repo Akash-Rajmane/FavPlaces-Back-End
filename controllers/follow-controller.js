@@ -143,7 +143,7 @@ export const getFollowRequests = async (req, res, next) => {
         .lean(),
     );
 
-    await setJson(cacheKey, requests, 30);
+    await setJson(cacheKey, requests, 60);
 
     res.json({ requests });
   } catch (error) {
@@ -340,7 +340,7 @@ export const getNetwork = async (req, res, next) => {
       suggestions: suggestions.map(formatNetworkUser),
     };
 
-    await setJson(cacheKey, networkPayload, 60);
+    await setJson(cacheKey, networkPayload, 300);
 
     res.json(networkPayload);
   } catch (error) {
