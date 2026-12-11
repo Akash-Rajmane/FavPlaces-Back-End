@@ -6,7 +6,8 @@ import PushSubscription from "../models/pushSubscription.js";
 import sendPush from "../util/push.js";
 import HttpError from "../models/http-error.js";
 import cacheKeys from "../util/cache-keys.js";
-import { deleteKeys, getJson, setJson } from "../util/cache.js";
+import { deleteByPrefix, deleteKeys, getJson, setJson } from "../util/cache.js";
+import { AVATAR_TRANSFORM, optimizeCloudinaryUrl } from "../util/image-url.js";
 import logger from "../util/logger.js";
 import {
   recordBusinessEvent,
@@ -19,13 +20,24 @@ const getRequestLogger = (req) =>
   req.logger?.child({ component: "follow-controller" }) || followLogger;
 
 const invalidateFollowCaches = async (requestRecipientId, otherUserId = null) => {
-  await deleteKeys(
-    cacheKeys.followRequests(requestRecipientId),
-    cacheKeys.followNetwork(requestRecipientId),
-    otherUserId ? cacheKeys.followNetwork(otherUserId) : null,
-    cacheKeys.publicUsers(),
-  );
+  await Promise.all([
+    deleteKeys(
+      cacheKeys.followRequests(requestRecipientId),
+      cacheKeys.followNetwork(requestRecipientId),
+      otherUserId ? cacheKeys.followNetwork(otherUserId) : null,
+    ),
+    deleteByPrefix(cacheKeys.publicUsersPrefix()),
+  ]);
 };
+
+const formatNetworkUser = (user) => ({
+  _id: user._id,
+  name: user.name,
+  image: optimizeCloudinaryUrl(user.image, AVATAR_TRANSFORM),
+  placesCount: Array.isArray(user.places)
+    ? user.places.length
+    : (user.placesCount ?? 0),
+});
 
 export const requestFollow = async (req, res, next) => {
   const requestLogger = getRequestLogger(req);
@@ -278,24 +290,54 @@ export const getNetwork = async (req, res, next) => {
       return res.json(cachedNetwork);
     }
 
-    const following = await Follow.find({ follower: userId, status: "accepted" })
-      .populate("following", "name image places");
+    const [allOutgoingFollows, incomingAcceptedFollows] = await Promise.all([
+      trackDatabaseOperation("find", "follows", () =>
+        Follow.find({ follower: userId })
+          .select("following status")
+          .populate("following", "name image places")
+          .lean(),
+      ),
+      trackDatabaseOperation("find", "follows", () =>
+        Follow.find({ following: userId, status: "accepted" })
+          .select("follower")
+          .populate("follower", "name image places")
+          .lean(),
+      ),
+    ]);
 
-    const followers = await Follow.find({ following: userId, status: "accepted" })
-      .populate("follower", "name image places");
+    const excludeIds = [new mongoose.Types.ObjectId(userId)];
+    const following = [];
 
-    const allFollows = await Follow.find({ follower: userId });
-    const excludeIds = allFollows.map(f => f.following.toString());
-    excludeIds.push(userId);
+    for (const follow of allOutgoingFollows) {
+      if (follow.following?._id) {
+        excludeIds.push(follow.following._id);
+        if (follow.status === "accepted") {
+          following.push(formatNetworkUser(follow.following));
+        }
+      }
+    }
 
-    const suggestions = await trackDatabaseOperation("find", "users", () => 
-      User.find({ _id: { $nin: excludeIds } }, "name image places").limit(15).lean()
+    const suggestions = await trackDatabaseOperation("aggregate", "users", () =>
+      User.aggregate([
+        { $match: { _id: { $nin: excludeIds } } },
+        { $limit: 15 },
+        {
+          $project: {
+            name: 1,
+            image: 1,
+            placesCount: { $size: { $ifNull: ["$places", []] } },
+          },
+        },
+      ]),
     );
 
     const networkPayload = {
-      following: following.map(f => f.following).filter(Boolean),
-      followers: followers.map(f => f.follower).filter(Boolean),
-      suggestions,
+      following,
+      followers: incomingAcceptedFollows
+        .map((f) => f.follower)
+        .filter(Boolean)
+        .map(formatNetworkUser),
+      suggestions: suggestions.map(formatNetworkUser),
     };
 
     await setJson(cacheKey, networkPayload, 60);

@@ -22,7 +22,12 @@ import {
 } from "../middleware/metrics.js";
 import logger from "../util/logger.js";
 import cacheKeys from "../util/cache-keys.js";
-import { deleteKeys, getJson, setJson } from "../util/cache.js";
+import { deleteByPrefix, deleteKeys, getJson, setJson } from "../util/cache.js";
+import {
+  optimizeCloudinaryUrl,
+  PLACE_CARD_TRANSFORM,
+  PLACE_DETAIL_TRANSFORM,
+} from "../util/image-url.js";
 import getCoordsForAddress from "../util/location.js";
 import sendPush from "../util/push.js";
 import { generateEmbedding } from "../services/gemini-service.js";
@@ -144,6 +149,90 @@ const removePlaceImage = async (imagePath, requestLogger) => {
   }
 };
 
+const notifyFollowersOfNewPlace = async ({
+  creatorId,
+  creatorName,
+  placeTitle,
+  placeId,
+  requestLogger,
+}) => {
+  try {
+    const followers = await trackDatabaseOperation("find", "follows", () =>
+      Follow.find({
+        following: creatorId,
+        status: "accepted",
+      })
+        .select("follower")
+        .lean(),
+    );
+
+    if (!followers.length) {
+      return;
+    }
+
+    const followerIds = followers.map((f) => f.follower);
+    const notificationDocs = followerIds.map((recipientId) => ({
+      recipient: recipientId,
+      sender: creatorId,
+      type: "NEW_PLACE",
+      message: `${creatorName} added a new place`,
+      link: `/${creatorId}/places`,
+    }));
+
+    const [, subscriptions] = await Promise.all([
+      trackDatabaseOperation("insertMany", "notifications", () =>
+        Notification.insertMany(notificationDocs, { ordered: false }),
+      ),
+      trackDatabaseOperation("find", "pushSubscriptions", () =>
+        PushSubscription.find({ user: { $in: followerIds } })
+          .select("subscription")
+          .lean(),
+      ),
+    ]);
+
+    if (subscriptions.length > 0) {
+      const pushPayload = {
+        title: `${creatorName} added a new place`,
+        body: placeTitle || "New place added",
+        url: `/${creatorId}/places`,
+      };
+
+      const PUSH_BATCH_SIZE = 25;
+      let failedCount = 0;
+
+      for (let i = 0; i < subscriptions.length; i += PUSH_BATCH_SIZE) {
+        const batch = subscriptions.slice(i, i + PUSH_BATCH_SIZE);
+        const batchResults = await Promise.allSettled(
+          batch.map((sub) => sendPush(sub.subscription, pushPayload)),
+        );
+        failedCount += batchResults.filter(
+          (result) => result.status === "rejected",
+        ).length;
+      }
+
+      if (failedCount > 0) {
+        requestLogger.warn("Some new-place push notifications failed", {
+          placeId,
+          failedCount,
+          totalSubscriptions: subscriptions.length,
+        });
+      }
+    }
+
+    requestLogger.debug("Follower notifications processed for a new place", {
+      placeId,
+      followerCount: followers.length,
+      pushSubscriptions: subscriptions.length,
+    });
+  } catch (error) {
+    requestLogger.error("Sending new place notifications failed", {
+      error,
+      placeId,
+      creatorId,
+    });
+  }
+};
+
 const getPlaceById = async (req, res, next) => {
   const requestLogger = getRequestLogger(req);
   const placeId = req.params.pid;
@@ -152,34 +241,44 @@ const getPlaceById = async (req, res, next) => {
     requestLogger.warn("Place lookup failed because the id is invalid", {
       placeId,
     });
-    return next(new HttpError("Invalid place ID.", 400));
+    return next(new HttpError("This place link isn't valid.", 400));
   }
 
   const cacheKey = cacheKeys.placeById(placeId);
   const cachedPlace = await getJson(cacheKey);
   if (cachedPlace) {
     requestLogger.debug("Fetched place from cache", { placeId });
+    res.set("Cache-Control", "public, max-age=0, must-revalidate");
     return res.json({ place: cachedPlace });
   }
 
   let place;
   try {
     place = await trackDatabaseOperation("findById", "places", () =>
-      Place.findById(placeId).lean({ virtuals: true }),
+      Place.findById(placeId)
+        .select("_id title description image address location_geo creator")
+        .lean(),
     );
   } catch (error) {
     requestLogger.error("Fetching place by id failed", { error, placeId });
-    return next(new HttpError("Something went wrong, could not find a place", 500));
+    return next(new HttpError("We couldn't load this place right now. Please try again.", 500));
   }
 
   if (!place) {
     requestLogger.warn("Place lookup returned no result", { placeId });
-    return next(new HttpError("Could not find a place for the provided id.", 404));
+    return next(new HttpError("We couldn't find that place. It may have been removed.", 404));
   }
 
-  await setJson(cacheKey, place, 120);
+  const placePayload = {
+    ...place,
+    id: place._id.toString(),
+    image: optimizeCloudinaryUrl(place.image, PLACE_DETAIL_TRANSFORM),
+  };
 
-  res.json({ place });
+  await setJson(cacheKey, placePayload, 120);
+
+  res.set("Cache-Control", "public, max-age=0, must-revalidate");
+  res.json({ place: placePayload });
 };
 
 const getPlacesByUserId = async (req, res, next) => {
@@ -190,48 +289,74 @@ const getPlacesByUserId = async (req, res, next) => {
     requestLogger.warn("User place lookup failed because the user id is invalid", {
       userId,
     });
-    return next(new HttpError("Invalid user id", 400));
+    return next(new HttpError("This user profile link isn't valid.", 400));
   }
 
-  const cacheKey = cacheKeys.placesByUser(userId);
-  const cachedPlaces = await getJson(cacheKey);
-  if (cachedPlaces) {
-    requestLogger.debug("Fetched user places from cache", { userId });
-    return res.json({ places: cachedPlaces });
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+  const skip = (page - 1) * limit;
+
+  const cacheKey = cacheKeys.placesByUser(userId, page, limit);
+  const cachedPayload = await getJson(cacheKey);
+  if (cachedPayload) {
+    requestLogger.debug("Fetched user places from cache", { userId, page, limit });
+    res.set("Cache-Control", "public, max-age=0, must-revalidate");
+    return res.json(cachedPayload);
   }
 
   let places;
+  let total;
   try {
     places = await trackDatabaseOperation("find", "places", () =>
       Place.find(
         { creator: userId },
         {
           title: 1,
-          description: 1,
           image: 1,
           address: 1,
           creator: 1,
-          location_geo: 1,
         },
-      ).lean(),
+      )
+        .sort({ _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
     );
+
+    total =
+      places.length < limit && (page === 1 || places.length > 0)
+        ? skip + places.length
+        : await trackDatabaseOperation("countDocuments", "places", () =>
+            Place.countDocuments({ creator: userId }),
+          );
   } catch (error) {
     requestLogger.error("Fetching places by user failed", { error, userId });
     return next(
-      new HttpError("Fetching places failed, please try again later", 500),
+      new HttpError("We couldn't load places right now. Please try again in a moment.", 500),
     );
   }
 
-  if (!places || places.length === 0) {
-    requestLogger.warn("No places were found for the requested user", { userId });
-    return next(
-      new HttpError("Could not find places for the provided user id.", 404),
-    );
-  }
+  const compactPlaces = (places || []).map((place) => ({
+    ...place,
+    image: optimizeCloudinaryUrl(place.image, PLACE_CARD_TRANSFORM),
+  }));
 
-  await setJson(cacheKey, places, 120);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const payload = {
+    places: compactPlaces,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages,
+      hasMore: page * limit < total,
+    },
+  };
 
-  res.json({ places });
+  await setJson(cacheKey, payload, 120);
+
+  res.set("Cache-Control", "public, max-age=0, must-revalidate");
+  res.json(payload);
 };
 
 const createPlace = async (req, res, next) => {
@@ -267,10 +392,17 @@ const createPlace = async (req, res, next) => {
     return next(new HttpError("Address is required", 422));
   }
 
-  let coordinates;
-  try {
-    coordinates = await getCoordsForAddress(address);
-  } catch (error) {
+  const textToEmbed = `${title}. ${description}. Located at: ${address}`;
+  const [coordsResult, embedResult, userResult] = await Promise.allSettled([
+    getCoordsForAddress(address),
+    generateEmbedding(textToEmbed),
+    trackDatabaseOperation("findById", "users", () =>
+      User.findById(req.userData.userId),
+    ),
+  ]);
+
+  if (coordsResult.status === "rejected") {
+    const error = coordsResult.reason;
     recordBusinessEvent("place_create", "geocode_failed");
     requestLogger.warn("Create place failed during address geocoding", {
       error,
@@ -280,14 +412,34 @@ const createPlace = async (req, res, next) => {
     return next(error);
   }
 
+  const coordinates = coordsResult.value;
+
   let embedding;
-  try {
-    const textToEmbed = `${title}. ${description}. Located at: ${address}`;
-    embedding = await generateEmbedding(textToEmbed);
-  } catch (embedError) {
-    requestLogger.warn("Embedding generation failed during place creation, continuing without vector", {
-      error: embedError.message,
+  if (embedResult.status === "fulfilled") {
+    embedding = embedResult.value;
+  } else {
+    requestLogger.warn(
+      "Embedding generation failed during place creation, continuing without vector",
+      { error: embedResult.reason?.message },
+    );
+  }
+
+  if (userResult.status === "rejected") {
+    recordBusinessEvent("place_create", "database_error");
+    requestLogger.error("Loading the creator failed during place creation", {
+      error: userResult.reason,
+      creatorId: req.userData.userId,
     });
+    return next(new HttpError("Creating place failed, please try again", 500));
+  }
+
+  const user = userResult.value;
+  if (!user) {
+    recordBusinessEvent("place_create", "user_not_found");
+    requestLogger.warn("Create place failed because the creator was not found", {
+      creatorId: req.userData.userId,
+    });
+    return next(new HttpError("Could not find user for provided id", 404));
   }
 
   const createdPlace = new Place({
@@ -302,28 +454,6 @@ const createPlace = async (req, res, next) => {
     creator: req.userData.userId,
     embedding,
   });
-
-  let user;
-  try {
-    user = await trackDatabaseOperation("findById", "users", () =>
-      User.findById(req.userData.userId),
-    );
-  } catch (error) {
-    recordBusinessEvent("place_create", "database_error");
-    requestLogger.error("Loading the creator failed during place creation", {
-      error,
-      creatorId: req.userData.userId,
-    });
-    return next(new HttpError("Creating place failed, please try again", 500));
-  }
-
-  if (!user) {
-    recordBusinessEvent("place_create", "user_not_found");
-    requestLogger.warn("Create place failed because the creator was not found", {
-      creatorId: req.userData.userId,
-    });
-    return next(new HttpError("Could not find user for provided id", 404));
-  }
 
   const sentimentResult = analyzer.analyze(description);
   const detectedCategories = detectCategories(title, description);
@@ -377,10 +507,10 @@ const createPlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_create", "success");
-  await deleteKeys(
-    cacheKeys.placesByUser(req.userData.userId),
-    cacheKeys.publicUsers(),
-  );
+  await Promise.all([
+    deleteByPrefix(cacheKeys.placesByUserPrefix(req.userData.userId)),
+    deleteByPrefix(cacheKeys.publicUsersPrefix()),
+  ]);
   requestLogger.info("Place created", {
     placeId: createdPlace._id.toString(),
     creatorId: req.userData.userId,
@@ -388,58 +518,19 @@ const createPlace = async (req, res, next) => {
     positiveSentiment: sentimentResult.score > 0,
   });
 
-  await syncCreatedPlace(createdPlace, requestLogger);
+  const placePayload = createdPlace.toObject({ virtuals: true });
+  res.status(201).json({ place: placePayload });
 
-  try {
-    const followers = await trackDatabaseOperation("find", "follows", () =>
-      Follow.find({
-        following: req.userData.userId,
-        status: "accepted",
-      }),
-    );
-
-    for (const follower of followers) {
-      await trackDatabaseOperation("insert", "notifications", () =>
-        Notification.create({
-          recipient: follower.follower,
-          sender: req.userData.userId,
-          type: "NEW_PLACE",
-          message: `${user.name} added a new place`,
-          link: `/${req.userData.userId}/places`,
-        }),
-      );
-
-      const sub = await trackDatabaseOperation(
-        "findOne",
-        "pushSubscriptions",
-        () => PushSubscription.findOne({ user: follower.follower }),
-      );
-
-      if (sub) {
-        void sendPush(sub.subscription, {
-          title: `${user.name} added a new place`,
-          body: createdPlace.title || "New place added",
-          url: `/${req.userData.userId}/places`,
-        });
-      }
-
-    }
-
-    requestLogger.debug("Follower notifications processed for a new place", {
-      placeId: createdPlace._id.toString(),
-      followerCount: followers.length,
-    });
-  } catch (error) {
-    requestLogger.error("Sending new place notifications failed", {
-      error,
-      placeId: createdPlace._id.toString(),
+  void Promise.allSettled([
+    syncCreatedPlace(createdPlace, requestLogger),
+    notifyFollowersOfNewPlace({
       creatorId: req.userData.userId,
-    });
-  }
-
-  res.status(201).json({
-    place: createdPlace.toObject({ virtuals: true }),
-  });
+      creatorName: user.name,
+      placeTitle: createdPlace.title,
+      placeId: createdPlace._id.toString(),
+      requestLogger,
+    }),
+  ]);
 };
 
 const updatePlace = async (req, res, next) => {
@@ -519,18 +610,18 @@ const updatePlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_update", "success");
-  await deleteKeys(
-    cacheKeys.placeById(placeId),
-    cacheKeys.placesByUser(place.creator.toString()),
-  );
+  await Promise.all([
+    deleteKeys(cacheKeys.placeById(placeId)),
+    deleteByPrefix(cacheKeys.placesByUserPrefix(place.creator.toString())),
+  ]);
   requestLogger.info("Place updated", {
     placeId,
     userId: req.userData.userId,
   });
 
-  await syncUpdatedPlace(place, requestLogger);
-
   res.status(200).json({ place: place.toObject({ getters: true }) });
+
+  void syncUpdatedPlace(place, requestLogger);
 };
 
 const deletePlace = async (req, res, next) => {
@@ -613,20 +704,22 @@ const deletePlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_delete", "success");
-  await deleteKeys(
-    cacheKeys.placeById(placeId),
-    cacheKeys.placesByUser(place.creator.id),
-    cacheKeys.publicUsers(),
-  );
+  await Promise.all([
+    deleteKeys(cacheKeys.placeById(placeId)),
+    deleteByPrefix(cacheKeys.placesByUserPrefix(place.creator.id)),
+    deleteByPrefix(cacheKeys.publicUsersPrefix()),
+  ]);
   requestLogger.info("Place deleted", {
     placeId,
     userId: req.userData.userId,
   });
 
-  await removePlaceFromAlgolia(placeId, requestLogger);
-  await removePlaceImage(imagePath, requestLogger);
-
   res.status(200).json({ message: "Deleted place." });
+
+  void Promise.allSettled([
+    removePlaceFromAlgolia(placeId, requestLogger),
+    removePlaceImage(imagePath, requestLogger),
+  ]);
 };
 
 const getNearbyPlaces = async (req, res, next) => {

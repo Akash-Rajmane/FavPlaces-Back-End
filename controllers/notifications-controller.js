@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Notification from "../models/notification.js";
 import HttpError from "../models/http-error.js";
 import logger from "../util/logger.js";
+import { AVATAR_TRANSFORM, optimizeCloudinaryUrl } from "../util/image-url.js";
 import {
   recordBusinessEvent,
   trackDatabaseOperation,
@@ -35,20 +36,40 @@ export const getNotifications = async (req, res, next) => {
       ],
     };
 
+    const NOTIFICATION_LIMIT = 50;
+
     const notifications = await trackDatabaseOperation(
       "find",
       "notifications",
       () =>
         Notification.find(unreadMatch)
+          .select("_id type message link sender createdAt")
           .sort({ createdAt: -1 })
+          .limit(NOTIFICATION_LIMIT)
           .populate("sender", "name image")
-          .lean({ virtuals: true }),
+          .lean(),
     );
 
-    const unreadCount = await trackDatabaseOperation(
-      "countDocuments",
-      "notifications",
-      () => Notification.countDocuments(unreadMatch),
+    const unreadCount =
+      notifications.length < NOTIFICATION_LIMIT
+        ? notifications.length
+        : await trackDatabaseOperation("countDocuments", "notifications", () =>
+            Notification.countDocuments(unreadMatch),
+          );
+
+    const compactNotifications = notifications.map((notification) =>
+      notification.sender?.image
+        ? {
+            ...notification,
+            sender: {
+              ...notification.sender,
+              image: optimizeCloudinaryUrl(
+                notification.sender.image,
+                AVATAR_TRANSFORM,
+              ),
+            },
+          }
+        : notification,
     );
 
     requestLogger.debug("Fetched notifications", {
@@ -62,7 +83,7 @@ export const getNotifications = async (req, res, next) => {
       Expires: "0",
     });
 
-    res.json({ notifications, unreadCount });
+    res.json({ notifications: compactNotifications, unreadCount });
   } catch (error) {
     requestLogger.error("Fetching notifications failed", {
       error,

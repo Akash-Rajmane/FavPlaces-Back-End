@@ -5,7 +5,8 @@ import mongoose from "mongoose";
 import HttpError from "../models/http-error.js";
 import User from "../models/user.js";
 import cacheKeys from "../util/cache-keys.js";
-import { deleteKeys, remember } from "../util/cache.js";
+import { deleteByPrefix, remember } from "../util/cache.js";
+import { optimizeCloudinaryUrl, USER_CARD_TRANSFORM } from "../util/image-url.js";
 import logger, { maskEmail } from "../util/logger.js";
 import {
   recordAuthEvent,
@@ -18,87 +19,165 @@ const usersLogger = logger.child({ component: "users-controller" });
 const getRequestLogger = (req) =>
   req.logger?.child({ component: "users-controller" }) || usersLogger;
 
+const parsePagination = (query) => {
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 50));
+  return { page, limit, skip: (page - 1) * limit };
+};
+
+const formatUserSummary = (user) => ({
+  ...user,
+  image: optimizeCloudinaryUrl(user.image, USER_CARD_TRANSFORM),
+});
+
 const getUsers = async (req, res, next) => {
   const requestLogger = getRequestLogger(req);
+  const { page, limit, skip } = parsePagination(req.query);
   let viewerId = null;
 
   if (req.userData?.userId && mongoose.isValidObjectId(req.userData.userId)) {
     viewerId = new mongoose.Types.ObjectId(req.userData.userId);
   }
 
+  const fetchPublicUsers = async () => {
+    const [result] = await trackDatabaseOperation("aggregate", "users", () =>
+      User.aggregate([
+        { $sort: { _id: -1 } },
+        {
+          $facet: {
+            items: [
+              { $skip: skip },
+              { $limit: limit },
+              {
+                $project: {
+                  name: 1,
+                  image: 1,
+                  placesCount: { $size: { $ifNull: ["$places", []] } },
+                },
+              },
+            ],
+            totalCount: [{ $count: "count" }],
+          },
+        },
+      ]),
+    );
+
+    const total = result?.totalCount?.[0]?.count || 0;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const users = (result?.items || []).map(formatUserSummary);
+
+    return {
+      users,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: page * limit < total,
+      },
+    };
+  };
+
   try {
     if (!viewerId) {
-      let users;
+      let payload;
       try {
         const { value, cacheHit } = await remember(
-          cacheKeys.publicUsers(),
+          cacheKeys.publicUsers(page, limit),
           120,
-          () =>
-            trackDatabaseOperation("find", "users", () =>
-              User.find({}, { name: 1, image: 1, places: 1 }).lean(),
-            ),
+          fetchPublicUsers,
         );
-        users = value;
-        requestLogger.debug("Fetched public users list", { cacheHit });
+        payload = value;
+        requestLogger.debug("Fetched public users list", {
+          cacheHit,
+          page,
+          limit,
+        });
       } catch (cacheErr) {
         requestLogger.warn("Cache fetch failed, falling back to direct query", {
           error: cacheErr.message,
         });
-        users = await trackDatabaseOperation("find", "users", () =>
-          User.find({}, { name: 1, image: 1, places: 1 }).lean(),
-        );
+        payload = await fetchPublicUsers();
       }
 
-      return res.json({ users });
+      res.set("Cache-Control", "public, max-age=0, must-revalidate");
+      return res.json(payload);
     }
 
-    const users = await trackDatabaseOperation("aggregate", "users", () =>
+    const [result] = await trackDatabaseOperation("aggregate", "users", () =>
       User.aggregate([
+        { $sort: { _id: -1 } },
         {
-          $project: {
-            name: 1,
-            image: 1,
-            places: 1,
-          },
-        },
-        {
-          $lookup: {
-            from: "follows",
-            let: { targetUserId: "$_id" },
-            pipeline: [
+          $facet: {
+            items: [
+              { $skip: skip },
+              { $limit: limit },
               {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ["$follower", viewerId] },
-                      { $eq: ["$following", "$$targetUserId"] },
+                $project: {
+                  name: 1,
+                  image: 1,
+                  placesCount: { $size: { $ifNull: ["$places", []] } },
+                },
+              },
+              {
+                $lookup: {
+                  from: "follows",
+                  let: { targetUserId: "$_id" },
+                  pipeline: [
+                    {
+                      $match: {
+                        $expr: {
+                          $and: [
+                            { $eq: ["$follower", viewerId] },
+                            { $eq: ["$following", "$$targetUserId"] },
+                          ],
+                        },
+                      },
+                    },
+                    { $project: { status: 1, _id: 0 } },
+                  ],
+                  as: "followData",
+                },
+              },
+              {
+                $addFields: {
+                  followStatus: {
+                    $cond: [
+                      { $eq: ["$_id", viewerId] },
+                      "$$REMOVE",
+                      {
+                        $ifNull: [
+                          { $arrayElemAt: ["$followData.status", 0] },
+                          "none",
+                        ],
+                      },
                     ],
                   },
                 },
               },
-              { $project: { status: 1, _id: 0 } },
+              { $project: { followData: 0 } },
             ],
-            as: "followData",
+            totalCount: [{ $count: "count" }],
           },
         },
-        {
-          $addFields: {
-            followStatus: {
-              $cond: [
-                { $eq: ["$_id", viewerId] },
-                "$$REMOVE",
-                {
-                  $ifNull: [{ $arrayElemAt: ["$followData.status", 0] }, "none"],
-                },
-              ],
-            },
-          },
-        },
-        { $project: { followData: 0 } },
       ]),
     );
 
-    res.json({ users });
+    const total = result?.totalCount?.[0]?.count || 0;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const users = (result?.items || []).map(formatUserSummary);
+
+    res.set("Cache-Control", "private, max-age=0, must-revalidate");
+    res.json({
+      users,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: page * limit < total,
+      },
+    });
   } catch (error) {
     requestLogger.error("Fetching users failed", { error, viewerId });
     return next(new HttpError("Fetching users failed", 500));
@@ -201,7 +280,7 @@ const signup = async (req, res, next) => {
   }
 
   recordBusinessEvent("user_signup", "success");
-  await deleteKeys(cacheKeys.publicUsers());
+  await deleteByPrefix(cacheKeys.publicUsersPrefix());
   requestLogger.info("User signed up", {
     userId: createdUser.id,
     email: maskedEmail,
@@ -367,7 +446,7 @@ const googleLogin = async (req, res, next) => {
 
       await trackDatabaseOperation("insert", "users", () => newUser.save());
       user = newUser.toObject({ virtuals: true });
-      await deleteKeys(cacheKeys.publicUsers());
+      await deleteByPrefix(cacheKeys.publicUsersPrefix());
       recordBusinessEvent("user_signup", "google_success");
       requestLogger.info("New user registered via Google", { userId: user._id.toString(), email: maskedEmail });
     } catch (createError) {

@@ -41,7 +41,7 @@ app.set("trust proxy", 1);
 app.use(attachRequestContext);
 app.use(metricsMiddleware);
 app.use(requestLoggingMiddleware);
-app.use(compression());
+app.use(compression({ threshold: 512, level: 6 }));
 app.use(bodyParser.json());
 
 process.on("unhandledRejection", (error) => {

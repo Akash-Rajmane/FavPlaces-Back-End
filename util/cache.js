@@ -161,6 +161,42 @@ const deleteKeys = async (...keys) => {
   }
 };
 
+const deleteByPrefix = async (prefix) => {
+  if (!prefix) {
+    return 0;
+  }
+
+  const redisClient = await getClient();
+  if (!redisClient) {
+    return 0;
+  }
+
+  try {
+    let deletedCount = 0;
+    let batch = [];
+
+    for await (const key of redisClient.scanIterator({
+      MATCH: `${prefix}*`,
+      COUNT: 100,
+    })) {
+      batch.push(key);
+      if (batch.length >= 100) {
+        deletedCount += await redisClient.del(batch);
+        batch = [];
+      }
+    }
+
+    if (batch.length > 0) {
+      deletedCount += await redisClient.del(batch);
+    }
+
+    return deletedCount;
+  } catch (error) {
+    cacheLogger.error("Redis prefix delete failed", { prefix, error });
+    return 0;
+  }
+};
+
 const remember = async (key, ttlSeconds, loader) => {
   try {
     const cachedValue = await getJson(key);
@@ -195,4 +231,4 @@ const disconnectCache = async () => {
   }
 };
 
-export { deleteKeys, disconnectCache, getJson, remember, setJson };
+export { deleteByPrefix, deleteKeys, disconnectCache, getJson, remember, setJson };

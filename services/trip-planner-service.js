@@ -244,6 +244,5 @@ Format the output strictly as a JSON object with this exact structure:
     liveWeather,
     calendarData,
     retrievedPlacesCount: candidatePlaces.length,
-    stops: optimizedStops,
   };
 };
