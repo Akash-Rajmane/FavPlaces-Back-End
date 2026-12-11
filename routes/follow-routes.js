@@ -1,6 +1,7 @@
 import express from "express";
 import * as followController from "../controllers/follow-controller.js";
 import checkAuth from "../middleware/check-auth.js";
+import { followActionLimiter } from "../middleware/rate-limit.js";
 
 const router = express.Router();
 
@@ -8,7 +9,7 @@ const router = express.Router();
 router.use(checkAuth);
 
 // Send follow request
-router.post("/request", followController.requestFollow);
+router.post("/request", followActionLimiter, followController.requestFollow);
 
 // Get pending follow requests
 router.get("/requests", followController.getFollowRequests);

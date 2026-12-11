@@ -1,5 +1,6 @@
 import express from "express";
 import checkAuth from "../middleware/check-auth.js";
+import { paymentLimiter } from "../middleware/rate-limit.js";
 import {
   createOrder,
   verifyPayment,
@@ -11,8 +12,8 @@ const router = express.Router();
 // All payment routes require active authentication
 router.use(checkAuth);
 
-router.post("/create-order", createOrder);
-router.post("/verify", verifyPayment);
+router.post("/create-order", paymentLimiter, createOrder);
+router.post("/verify", paymentLimiter, verifyPayment);
 router.get("/status", getPaymentStatus);
 
 export default router;

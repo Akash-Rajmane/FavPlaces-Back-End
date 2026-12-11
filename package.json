@@ -7,6 +7,10 @@
   "scripts": {
     "start": "nodemon -r dotenv/config app.js",
     "dev": "nodemon -r dotenv/config app.js",
+    "redis_start": "node scripts/startWithFlags.js REDIS_ENABLED=true",
+    "loki_start": "node scripts/startWithFlags.js LOKI_ENABLED=true",
+    "prometheus_start": "node scripts/startWithFlags.js PROMETHEUS_REMOTE_WRITE_ENABLED=true",
+    "all_start": "node scripts/startWithFlags.js REDIS_ENABLED=true LOKI_ENABLED=true PROMETHEUS_REMOTE_WRITE_ENABLED=true",
     "sync": "node -r dotenv/config scripts/syncAlgolia.js"
   },
   "engines": {
@@ -25,6 +29,7 @@
     "compression": "^1.8.1",
     "dotenv": "^16.3.1",
     "express": "^4.18.2",
+    "express-rate-limit": "^8.7.6",
     "express-validator": "^7.0.1",
     "google-auth-library": "^10.9.1",
     "jsonwebtoken": "^9.0.0",

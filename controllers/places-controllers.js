@@ -21,6 +21,8 @@ import {
   trackExternalCall,
 } from "../middleware/metrics.js";
 import logger from "../util/logger.js";
+import cacheKeys from "../util/cache-keys.js";
+import { deleteKeys, getJson, setJson } from "../util/cache.js";
 import getCoordsForAddress from "../util/location.js";
 import sendPush from "../util/push.js";
 import { generateEmbedding } from "../services/gemini-service.js";
@@ -153,6 +155,13 @@ const getPlaceById = async (req, res, next) => {
     return next(new HttpError("Invalid place ID.", 400));
   }
 
+  const cacheKey = cacheKeys.placeById(placeId);
+  const cachedPlace = await getJson(cacheKey);
+  if (cachedPlace) {
+    requestLogger.debug("Fetched place from cache", { placeId });
+    return res.json({ place: cachedPlace });
+  }
+
   let place;
   try {
     place = await trackDatabaseOperation("findById", "places", () =>
@@ -168,6 +177,8 @@ const getPlaceById = async (req, res, next) => {
     return next(new HttpError("Could not find a place for the provided id.", 404));
   }
 
+  await setJson(cacheKey, place, 120);
+
   res.json({ place });
 };
 
@@ -180,6 +191,13 @@ const getPlacesByUserId = async (req, res, next) => {
       userId,
     });
     return next(new HttpError("Invalid user id", 400));
+  }
+
+  const cacheKey = cacheKeys.placesByUser(userId);
+  const cachedPlaces = await getJson(cacheKey);
+  if (cachedPlaces) {
+    requestLogger.debug("Fetched user places from cache", { userId });
+    return res.json({ places: cachedPlaces });
   }
 
   let places;
@@ -210,6 +228,8 @@ const getPlacesByUserId = async (req, res, next) => {
       new HttpError("Could not find places for the provided user id.", 404),
     );
   }
+
+  await setJson(cacheKey, places, 120);
 
   res.json({ places });
 };
@@ -357,6 +377,10 @@ const createPlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_create", "success");
+  await deleteKeys(
+    cacheKeys.placesByUser(req.userData.userId),
+    cacheKeys.publicUsers(),
+  );
   requestLogger.info("Place created", {
     placeId: createdPlace._id.toString(),
     creatorId: req.userData.userId,
@@ -495,6 +519,10 @@ const updatePlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_update", "success");
+  await deleteKeys(
+    cacheKeys.placeById(placeId),
+    cacheKeys.placesByUser(place.creator.toString()),
+  );
   requestLogger.info("Place updated", {
     placeId,
     userId: req.userData.userId,
@@ -585,6 +613,11 @@ const deletePlace = async (req, res, next) => {
   }
 
   recordBusinessEvent("place_delete", "success");
+  await deleteKeys(
+    cacheKeys.placeById(placeId),
+    cacheKeys.placesByUser(place.creator.id),
+    cacheKeys.publicUsers(),
+  );
   requestLogger.info("Place deleted", {
     placeId,
     userId: req.userData.userId,

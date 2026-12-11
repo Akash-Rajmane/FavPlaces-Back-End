@@ -2,6 +2,11 @@ import express from "express";
 import multer from "multer";
 import checkAuth from "../middleware/check-auth.js";
 import {
+  aiAskLimiter,
+  aiEditLimiter,
+  aiTripLimiter,
+} from "../middleware/rate-limit.js";
+import {
   analyzeImageHandler,
   polishDescriptionHandler,
   askPlaceAssistantHandler,
@@ -25,10 +30,10 @@ const uploadMemory = multer({
 });
 
 // POST /api/ai/ask-place (Accessible to all users viewing a place)
-router.post("/ask-place", askPlaceAssistantHandler);
+router.post("/ask-place", aiAskLimiter, askPlaceAssistantHandler);
 
 // POST /api/ai/plan-trip (Autonomous trip planner - Premium Pro feature)
-router.post("/plan-trip", checkAuth, planTripHandler);
+router.post("/plan-trip", checkAuth, aiTripLimiter, planTripHandler);
 
 // Protect creation/editing AI endpoints with authenticated session
 router.use(checkAuth);
@@ -36,11 +41,12 @@ router.use(checkAuth);
 // POST /api/ai/analyze-image
 router.post(
   "/analyze-image",
+  aiEditLimiter,
   uploadMemory.single("image"),
   analyzeImageHandler
 );
 
 // POST /api/ai/polish-description
-router.post("/polish-description", polishDescriptionHandler);
+router.post("/polish-description", aiEditLimiter, polishDescriptionHandler);
 
 export default router;

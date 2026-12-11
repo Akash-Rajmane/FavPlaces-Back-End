@@ -2,6 +2,8 @@ import axios from "axios";
 import { GoogleGenAI } from "@google/genai";
 import HttpError from "../models/http-error.js";
 import { trackExternalCall } from "../middleware/metrics.js";
+import cacheKeys from "./cache-keys.js";
+import { getJson, setJson } from "./cache.js";
 import logger from "./logger.js";
 
 const locationLogger = logger.child({ component: "location" });
@@ -69,6 +71,17 @@ async function getCoordsForAddress(address) {
     throw new HttpError("Address is required", 422);
   }
 
+  const cacheKey = cacheKeys.geocodeAddress(address);
+  const cachedCoords = await getJson(cacheKey);
+  if (
+    cachedCoords &&
+    typeof cachedCoords.lat === "number" &&
+    typeof cachedCoords.lng === "number"
+  ) {
+    locationLogger.debug("Resolved coordinates from cache", { address });
+    return cachedCoords;
+  }
+
   const API_KEY = process.env.GMAP_GEOCODE_API_KEY;
 
   if (API_KEY) {
@@ -87,7 +100,9 @@ async function getCoordsForAddress(address) {
 
       const data = response.data;
       if (data && data.status === "OK" && data.results && data.results.length > 0) {
-        return data.results[0].geometry.location;
+        const coords = data.results[0].geometry.location;
+        await setJson(cacheKey, coords, 86400);
+        return coords;
       }
 
       locationLogger.warn("Google Maps geocoding returned non-OK status", {
@@ -105,7 +120,9 @@ async function getCoordsForAddress(address) {
 
   // Fallback to Gemini geocoding if Google Maps API key is restricted or failed
   try {
-    return await getCoordsWithGemini(address);
+    const coords = await getCoordsWithGemini(address);
+    await setJson(cacheKey, coords, 86400);
+    return coords;
   } catch (geminiError) {
     locationLogger.error("Both Google Maps and Gemini geocoding failed", {
       address,

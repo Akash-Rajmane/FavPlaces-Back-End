@@ -18,9 +18,11 @@ const followLogger = logger.child({ component: "follow-controller" });
 const getRequestLogger = (req) =>
   req.logger?.child({ component: "follow-controller" }) || followLogger;
 
-const invalidateFollowCaches = async (requestRecipientId) => {
+const invalidateFollowCaches = async (requestRecipientId, otherUserId = null) => {
   await deleteKeys(
     cacheKeys.followRequests(requestRecipientId),
+    cacheKeys.followNetwork(requestRecipientId),
+    otherUserId ? cacheKeys.followNetwork(otherUserId) : null,
     cacheKeys.publicUsers(),
   );
 };
@@ -78,7 +80,7 @@ export const requestFollow = async (req, res, next) => {
     }
 
     recordBusinessEvent("follow_request", "success");
-    await invalidateFollowCaches(userId);
+    await invalidateFollowCaches(userId, followerId);
     requestLogger.info("Follow request sent", {
       followId: follow._id.toString(),
       followerId,
@@ -194,7 +196,7 @@ export const acceptFollow = async (req, res, next) => {
     }
 
     recordBusinessEvent("follow_accept", "success");
-    await invalidateFollowCaches(req.userData.userId);
+    await invalidateFollowCaches(req.userData.userId, follow.follower.toString());
     requestLogger.info("Follow request accepted", {
       followId,
       userId: req.userData.userId,
@@ -245,7 +247,7 @@ export const rejectFollow = async (req, res, next) => {
     );
 
     recordBusinessEvent("follow_reject", "success");
-    await invalidateFollowCaches(req.userData.userId);
+    await invalidateFollowCaches(req.userData.userId, follow.follower.toString());
     requestLogger.info("Follow request rejected", {
       followId,
       userId: req.userData.userId,
@@ -269,6 +271,13 @@ export const getNetwork = async (req, res, next) => {
   const userId = req.userData.userId;
 
   try {
+    const cacheKey = cacheKeys.followNetwork(userId);
+    const cachedNetwork = await getJson(cacheKey);
+    if (cachedNetwork) {
+      requestLogger.debug("Fetched follow network from cache", { userId });
+      return res.json(cachedNetwork);
+    }
+
     const following = await Follow.find({ follower: userId, status: "accepted" })
       .populate("following", "name image places");
 
@@ -283,11 +292,15 @@ export const getNetwork = async (req, res, next) => {
       User.find({ _id: { $nin: excludeIds } }, "name image places").limit(15).lean()
     );
 
-    res.json({
+    const networkPayload = {
       following: following.map(f => f.following).filter(Boolean),
       followers: followers.map(f => f.follower).filter(Boolean),
-      suggestions
-    });
+      suggestions,
+    };
+
+    await setJson(cacheKey, networkPayload, 60);
+
+    res.json(networkPayload);
   } catch (error) {
     requestLogger.error("Fetching network failed", { error, userId });
     return next(new HttpError("Fetching network failed", 500));

@@ -19,6 +19,7 @@ import {
   setApplicationReady,
   setMongoConnectionStatus,
 } from "./middleware/metrics.js";
+import { apiLimiter } from "./middleware/rate-limit.js";
 import {
   attachRequestContext,
   requestLoggingMiddleware,
@@ -35,6 +36,7 @@ const appLogger = logger.child({ component: "app" });
 const port = Number(process.env.PORT || 5000);
 
 const app = express();
+app.set("trust proxy", 1);
 
 app.use(attachRequestContext);
 app.use(metricsMiddleware);
@@ -140,6 +142,8 @@ app.get(prometheusConfig.metricsEndpoint, async (req, res) => {
     res.status(500).json({ error: "Failed to generate metrics" });
   }
 });
+
+app.use("/api", apiLimiter);
 
 app.use("/api/places", placesRoutes);
 app.use("/api/users", usersRoutes);
